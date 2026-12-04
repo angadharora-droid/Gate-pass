@@ -294,7 +294,7 @@ router.post('/', requireRole('admin', 'supermanager', 'manager', 'staff'), async
 
   const newPass = {
     id: uuidv4(),
-    passNumber: await generatePassNumber({ type, direction, returnable: returnable ?? false }),
+    passNumber: await generatePassNumber({ type, direction, returnable: returnable ?? false, branchCode: srcBranch.code }),
     type,
     direction,
     status: asDraft ? 'draft' : (selfApproving ? 'approved' : 'pending'),
@@ -437,7 +437,7 @@ router.post('/inward', requireRole('time_office', 'admin'), asyncHandler(async (
 
   const newPass = {
     id: uuidv4(),
-    passNumber: await generatePassNumber({ type: 'inward', direction: 'external', returnable }),
+    passNumber: await generatePassNumber({ type: 'inward', direction: 'external', returnable, branchCode: branch.code }),
     type: 'inward',
     direction: 'external',
     status: 'completed',

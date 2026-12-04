@@ -466,18 +466,27 @@ function DepartmentsTab() {
 function BranchesTab() {
   const [branches, setBranches] = useState([]);
   const [modal, setModal] = useState(null);
-  const [form, setForm] = useState({ name: '', location: '' });
+  const [form, setForm] = useState({ name: '', code: '', location: '' });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
   const load = () => api.getBranches(true).then(setBranches);
   useEffect(() => { load(); }, []);
 
-  const openCreate = () => { setForm({ name: '', location: '' }); setError(''); setModal('create'); };
-  const openEdit   = (b) => { setForm({ name: b.name, location: b.location }); setError(''); setModal(b); };
+  const openCreate = () => { setForm({ name: '', code: '', location: '' }); setError(''); setModal('create'); };
+  const openEdit   = (b) => { setForm({ name: b.name, code: b.code || '', location: b.location }); setError(''); setModal(b); };
   const set        = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  // Branch codes are 2–5 capital letters / digits (mirrors backend BRANCH_CODE_RE)
+  const setCode    = (v) => set('code', v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5));
+  // Editing a branch that already has a code, and the code was changed
+  const codeChanged = modal && modal !== 'create' && !!modal.code && form.code !== modal.code;
 
   const handleSave = async () => {
+    if (codeChanged && form.code && !confirm(
+      `Change the branch code from ${modal.code} to ${form.code}?\n\n` +
+      `Every pass number of ${modal.name} will start with ${form.code} instead of ${modal.code} — ` +
+      `including passes already printed with ${modal.code}. The running numbers do not change.`
+    )) return;
     setError(''); setLoading(true);
     try {
       if (modal === 'create') await api.createBranch(form);
@@ -515,6 +524,9 @@ function BranchesTab() {
                 </div>
                 <StatusDot active={isActive} />
               </div>
+              <div style={{ fontSize: 12.5, color: 'var(--text2)', marginBottom: 6 }}>
+                Pass numbers start with <span className="pass-number" style={{ fontWeight: 700 }}>{b.code || '—'}</span>
+              </div>
               <div style={{ fontSize: 10.5, fontFamily: 'var(--font-mono)', color: 'var(--text3)', marginBottom: 14, letterSpacing: '0.02em' }}>
                 ID: {b.id}
               </div>
@@ -535,6 +547,23 @@ function BranchesTab() {
             <div className="form-group">
               <label className="form-label">Branch Name *</label>
               <input className="form-input" value={form.name} onChange={e => set('name', e.target.value)} placeholder="e.g. Head Office" />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Branch Code{modal === 'create' ? '' : ' *'}</label>
+              <input
+                className="form-input"
+                style={{ fontFamily: 'var(--font-mono)' }}
+                value={form.code}
+                onChange={e => setCode(e.target.value)}
+                placeholder={modal === 'create' ? 'Leave blank to make one from the name' : 'e.g. HO'}
+              />
+              <div className="form-hint">
+                2 to 5 letters or digits. Every gate pass number generated at this branch starts with it
+                {form.code ? <> — e.g. <span className="pass-number">{form.code}-GPE-OR-{new Date().getFullYear()}-01</span></> : null}.
+                {codeChanged && form.code
+                  ? ` Saving changes ${modal.code} to ${form.code} on this branch’s existing pass numbers too; their running numbers stay the same.`
+                  : ''}
+              </div>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label className="form-label">Location / Address</label>

@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { dbc, NO_ID, ROLES, NO_DEPT_ROLES, UNITS, CATEGORIES, normalizeItemName, logAudit } from '../data/db.js';
+import {
+  dbc, NO_ID, ROLES, NO_DEPT_ROLES, UNITS, CATEGORIES, normalizeItemName, logAudit,
+  normalizeBranchCode, branchCodeError, suggestBranchCode, syncPassNumbersToBranchCode,
+} from '../data/db.js';
 import { authMiddleware, requireRole } from '../middleware/auth.js';
 import { hasRole, rolesOf, primaryRole } from '../lib/roles.js';
 import { hashPassword } from '../lib/security.js';
@@ -40,20 +43,28 @@ branchesRouter.get('/', asyncHandler(async (req, res) => {
 }));
 
 branchesRouter.post('/', requireRole('admin'), asyncHandler(async (req, res) => {
-  const { name, location } = req.body;
+  const { name, location, code } = req.body;
   if (!name?.trim()) return res.status(400).json({ error: 'Branch name required' });
   const branches = await dbc('branches').find({}, NO_ID).toArray();
   if (branches.find(b => b.name.toLowerCase() === name.trim().toLowerCase())) {
     return res.status(400).json({ error: 'Branch with this name already exists' });
   }
+  // The code that starts this branch's pass numbers — left blank, one is
+  // made from the name; either way the admin can change it later.
+  const wantedCode = normalizeBranchCode(code);
+  if (wantedCode) {
+    const codeError = branchCodeError(wantedCode, branches);
+    if (codeError) return res.status(400).json({ error: codeError });
+  }
   const branch = {
     id: uuidv4(),
     name: name.trim(),
+    code: wantedCode || suggestBranchCode(name, branches),
     location: location?.trim() || '',
     active: true,
   };
   await dbc('branches').insertOne({ ...branch });
-  await logAudit('CREATE_BRANCH', req.user.id, branch.id, { name: branch.name, location: branch.location });
+  await logAudit('CREATE_BRANCH', req.user.id, branch.id, { name: branch.name, code: branch.code, location: branch.location });
   res.status(201).json(branch);
 }));
 
@@ -61,21 +72,39 @@ branchesRouter.patch('/:id', requireRole('admin'), asyncHandler(async (req, res)
   const branch = await dbc('branches').findOne({ id: req.params.id }, NO_ID);
   if (!branch) return res.status(404).json({ error: 'Branch not found' });
   const before = { ...branch };
-  const { name, location, active } = req.body;
+  const { name, location, active, code } = req.body;
+  const siblings = (name !== undefined || code !== undefined)
+    ? (await dbc('branches').find({}, NO_ID).toArray()).filter(b => b.id !== branch.id)
+    : [];
   if (name !== undefined) {
     const trimmed = name.trim();
     if (!trimmed) return res.status(400).json({ error: 'Branch name required' });
-    const siblings = await dbc('branches').find({}, NO_ID).toArray();
-    if (siblings.find(b => b.id !== branch.id && b.name.toLowerCase() === trimmed.toLowerCase())) {
+    if (siblings.find(b => b.name.toLowerCase() === trimmed.toLowerCase())) {
       return res.status(400).json({ error: 'Branch with this name already exists' });
     }
     branch.name = trimmed;
   }
+  if (code !== undefined) {
+    const wantedCode = normalizeBranchCode(code);
+    if (wantedCode !== branch.code) {
+      const codeError = branchCodeError(wantedCode, siblings);
+      if (codeError) return res.status(400).json({ error: codeError });
+      branch.code = wantedCode;
+    }
+  }
   if (location !== undefined) branch.location = location.trim();
   if (active !== undefined) branch.active = active;
   await dbc('branches').replaceOne({ id: branch.id }, branch);
-  const changes = changesOf(before, branch, ['name', 'location', 'active']);
-  if (Object.keys(changes).length) await logAudit('UPDATE_BRANCH', req.user.id, branch.id, { name: branch.name, changes });
+  // A changed code is carried into the branch's existing pass numbers, so
+  // every number always shows the branch's current code. Only the code in
+  // front changes — the running number stays as issued.
+  const passNumbersUpdated = branch.code !== before.code ? await syncPassNumbersToBranchCode(branch) : 0;
+  const changes = changesOf(before, branch, ['name', 'code', 'location', 'active']);
+  if (Object.keys(changes).length) {
+    await logAudit('UPDATE_BRANCH', req.user.id, branch.id, {
+      name: branch.name, changes, ...(passNumbersUpdated ? { passNumbersUpdated } : {}),
+    });
+  }
   res.json(branch);
 }));
 

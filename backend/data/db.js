@@ -99,6 +99,7 @@ export async function connectDb() {
   handle = client.db(process.env.MONGODB_DB || 'gatepass');
   await ensureIndexes();
   await seedIfEmpty();
+  await ensureBranchCodes();
   await dropSeededItems();
   return handle;
 }
@@ -136,6 +137,9 @@ async function ensureIndexes() {
     users.createIndex({ email: 1 }, { unique: true, sparse: true }),
     users.createIndex({ loginId: 1 }, { unique: true, sparse: true }),
     handle.collection('branches').createIndex({ id: 1 }, { unique: true }),
+    // Branch codes head every pass number — two branches must never share one.
+    // Sparse: branches that predate codes have none until ensureBranchCodes runs.
+    handle.collection('branches').createIndex({ code: 1 }, { unique: true, sparse: true }),
     handle.collection('departments').createIndex({ id: 1 }, { unique: true }),
     handle.collection('gatePasses').createIndex({ id: 1 }, { unique: true }),
     handle.collection('gatePasses').createIndex({ createdAt: -1 }),
@@ -164,7 +168,7 @@ const SEED_USERS = [
 ];
 
 const SEED_BRANCHES = [
-  { id: 'b1', name: 'Main Branch', location: '', active: true },
+  { id: 'b1', name: 'Main Branch', code: 'MB', location: '', active: true },
 ];
 
 // Departments are admin-defined per branch; users are assigned to a department
@@ -219,6 +223,26 @@ async function seedIfEmpty() {
   }
 }
 
+// ─── BRANCH CODES ON PASS NUMBERS ────────────────────────────────────────────
+// Every branch needs a code before a pass number can name it. A branch that
+// predates branch codes gets a starting one from its name (admins can change
+// it), and any pass number not carrying its branch's current code is brought
+// in line — on the first boot after this shipped that is every existing pass,
+// afterwards only strays (e.g. a code change interrupted half-way). Only the
+// code in front is written: running numbers stay exactly as issued.
+async function ensureBranchCodes() {
+  const branches = await handle.collection('branches').find({}, NO_ID).toArray();
+  for (const b of branches) {
+    if (!b.code) {
+      b.code = suggestBranchCode(b.name, branches.filter(o => o !== b));
+      await handle.collection('branches').updateOne({ id: b.id }, { $set: { code: b.code } });
+      console.log(`✓ Branch "${b.name}" assigned code ${b.code}`);
+    }
+    const updated = await syncPassNumbersToBranchCode(b);
+    if (updated) console.log(`✓ ${updated} pass number(s) of "${b.name}" now start with ${b.code}`);
+  }
+}
+
 // ─── ONE-TIME CLEANUP: DROP THE BULK-IMPORTED ITEM CATALOGUE ─────────────────
 // Earlier builds seeded the items master from an Excel export (~17k rows,
 // stored with source: 'ids'). The master is now meant to hold ONLY items that
@@ -270,8 +294,10 @@ export function passNumberCode(type, returnable) {
 }
 
 // Atomic per-series counter — each code (IR / INR / OR / ONR) keeps its own
-// sequence starting at 01. Safe even with concurrent pass creation.
-export async function generatePassNumber({ type, direction, returnable } = {}) {
+// sequence starting at 01, shared by every branch. Safe even with concurrent
+// pass creation. `branchCode` is the code of the branch the pass is generated
+// at and goes in front: HCN-GPE-OR-2026-14.
+export async function generatePassNumber({ type, direction, returnable, branchCode } = {}) {
   const code = passNumberCode(type, returnable);
   const doc = await dbc('counters').findOneAndUpdate(
     { _id: `passNumber:${code}` },
@@ -279,7 +305,85 @@ export async function generatePassNumber({ type, direction, returnable } = {}) {
     { upsert: true, returnDocument: 'after' },
   );
   const year = new Date().getFullYear();
-  return `${passNumberPrefix(direction)}-${code}-${year}-${String(doc.seq).padStart(2, '0')}`;
+  const number = `${passNumberPrefix(direction)}-${code}-${year}-${String(doc.seq).padStart(2, '0')}`;
+  return branchCode ? `${branchCode}-${number}` : number;
+}
+
+// ─── BRANCH CODES ─────────────────────────────────────────────────────────────
+// The short code an admin gives each branch (Admin → Branches). It is the first
+// part of every pass number generated at that branch, and it can be changed:
+// the branch's existing numbers then take the new code (see
+// syncPassNumbersToBranchCode) while their running numbers stay as issued.
+export const BRANCH_CODE_RE = /^[A-Z0-9]{2,5}$/;
+// Parts every pass number already has — a branch code equal to one of them
+// would read as part of the number instead of as a branch.
+const RESERVED_BRANCH_CODES = ['GP', 'GPI', 'GPE', ...PASS_NUMBER_CODES];
+
+export function normalizeBranchCode(raw) {
+  return String(raw ?? '').trim().toUpperCase();
+}
+
+// Why `code` can't be used, or null when it can. `others` = every OTHER branch
+// (active or not — a deactivated branch's passes still carry its code).
+export function branchCodeError(code, others = []) {
+  if (!BRANCH_CODE_RE.test(code)) return 'Branch code must be 2 to 5 letters or digits, e.g. HCN';
+  if (RESERVED_BRANCH_CODES.includes(code))
+    return `"${code}" is already part of every pass number — choose a different branch code`;
+  const clash = others.find(b => b.code === code);
+  if (clash) return `Branch code "${code}" is already used by ${clash.name}`;
+  return null;
+}
+
+// Starting code for a branch that was given none: the initials of its name
+// ("Hotel Centre Point" → HCP), or the first letters of a one-word name, with
+// a number added when that is taken.
+export function suggestBranchCode(name, others = []) {
+  const words = String(name || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  let base = words.length > 1 ? words.map(w => w[0]).join('').slice(0, 4) : (words[0] || '').slice(0, 3);
+  if (base.length < 2) base = `${base}BR`.slice(0, 3);
+  if (!branchCodeError(base, others)) return base;
+  for (let n = 2; ; n++) {
+    const candidate = `${base.slice(0, 5 - String(n).length)}${n}`;
+    if (!branchCodeError(candidate, others)) return candidate;
+  }
+}
+
+// A pass number without its branch code — the part that never changes.
+const PASS_NUMBER_TAIL_RE = /GP[IE]-(?:IR|INR|OR|ONR)-\d{4}-\d+$/;
+
+// Put `branch.code` in front of every pass number generated at that branch
+// that doesn't already start with it — numbers from before branch codes
+// existed, and numbers still carrying a code the branch has since changed.
+// A pass is generated at its source branch (outward passes and transfers) or,
+// for Security's direct inward entries, which have no source branch, at the
+// gate that logged it. Returns how many numbers were updated.
+export async function syncPassNumbersToBranchCode(branch) {
+  if (!branch?.code) return 0;
+  const { modifiedCount } = await dbc('gatePasses').updateMany(
+    {
+      $or: [{ sourceBranch: branch.id }, { sourceBranch: null, destinationBranch: branch.id }],
+      $and: [
+        { passNumber: PASS_NUMBER_TAIL_RE },
+        { passNumber: { $not: new RegExp(`^${branch.code}-GP[IE]-`) } },
+      ],
+    },
+    [{
+      $set: {
+        passNumber: {
+          $concat: [branch.code, '-', {
+            $let: {
+              vars: { tail: { $regexFind: { input: '$passNumber', regex: PASS_NUMBER_TAIL_RE } } },
+              in: '$$tail.match',
+            },
+          }],
+        },
+        // Bump `version` too, so a pass save based on a read from before the
+        // change fails (409) instead of writing the old number back (savePass)
+        version: { $add: [{ $ifNull: ['$version', 0] }, 1] },
+      },
+    }],
+  );
+  return modifiedCount;
 }
 
 // Case/space-insensitive identity for item names, so "Dinner Plate" typed on a

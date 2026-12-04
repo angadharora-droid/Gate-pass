@@ -149,7 +149,8 @@ check('staff creates pending pass', created.status === 201 && created.json?.stat
 check('outward "To" stored under the vendor-list spelling with its id',
   created.json?.destinationPerson === 'Repair Shop' && created.json?.vendorId === seededVendors['Repair Shop'],
   JSON.stringify({ to: created.json?.destinationPerson, vendorId: created.json?.vendorId }));
-check('numbering starts at 01 on fresh db', created.json?.passNumber === 'GPE-OR-' + new Date().getFullYear() + '-01', created.json?.passNumber);
+// The number leads with the code of the branch it was generated at (seed branch = MB)
+check('numbering starts at 01 on fresh db, headed by the branch code', created.json?.passNumber === 'MB-GPE-OR-' + new Date().getFullYear() + '-01', created.json?.passNumber);
 const passId = created.json?.id;
 
 const staffApprove = await api('PATCH', `/gate-passes/${passId}/status`, { token: staff, body: { action: 'approve' } });
@@ -276,7 +277,7 @@ check('inward accepts multiple documents', multiDoc.status === 201 &&
 // INR series at 01 and 02 rather than continuing a shared count.
 const yr = new Date().getFullYear();
 check('each pass series numbers independently from 01',
-  inward.json?.passNumber === `GPE-INR-${yr}-01` && multiDoc.json?.passNumber === `GPE-INR-${yr}-02`,
+  inward.json?.passNumber === `MB-GPE-INR-${yr}-01` && multiDoc.json?.passNumber === `MB-GPE-INR-${yr}-02`,
   `${inward.json?.passNumber} / ${multiDoc.json?.passNumber}`);
 
 const badDoc = await api('POST', '/gate-passes/inward', {
@@ -424,6 +425,7 @@ check('audit is admin-only', auditDenied.status === 403);
 // ─── Admin CRUD guards ───────────────────────────────────────────────────────
 const newBranch = await api('POST', '/branches', { token: admin, body: { name: 'Second Branch', location: 'Elsewhere' } });
 check('admin creates branch', newBranch.status === 201);
+check('a branch created without a code gets one from its name', newBranch.json?.code === 'SB', newBranch.json?.code);
 const dupBranch = await api('POST', '/branches', { token: admin, body: { name: 'second branch' } });
 check('duplicate branch name rejected (case-insensitive)', dupBranch.status === 400);
 
@@ -1222,6 +1224,72 @@ const deptAudit = (await api('GET', '/audit', { token: admin })).json.filter(l =
 check('department changes are audited with before → after',
   deptAudit.some(l => l.action === 'CREATE_DEPARTMENT') &&
   deptAudit.some(l => l.action === 'UPDATE_DEPARTMENT' && l.details?.changes?.name?.to === 'Audit Dept 2'));
+
+// ─── Branch codes head every pass number, and can be changed ────────────────
+const dupCode = await api('POST', '/branches', { token: admin, body: { name: 'Code Clash Branch', code: 'mb' } });
+check('a branch code already in use is rejected (case-insensitive)', dupCode.status === 400, JSON.stringify(dupCode.json));
+const codedBranch = await api('POST', '/branches', { token: admin, body: { name: 'Coded Branch', code: ' cb9 ' } });
+check('a branch code given on create is kept, upper-cased', codedBranch.status === 201 && codedBranch.json?.code === 'CB9', JSON.stringify(codedBranch.json));
+const badCodes = await Promise.all(['TOO-LONG', 'X', '', 'GPE', 'ONR', 'SB'].map(code =>
+  api('PATCH', `/branches/${b1}`, { token: admin, body: { code } })));
+check('malformed, reserved and already-used branch codes are rejected on edit',
+  badCodes.every(r => r.status === 400), badCodes.map(r => r.status).join(','));
+
+// A pass generated at the second branch (admins may author for any branch)
+const secondBranchPass = await api('POST', '/gate-passes', {
+  token: admin,
+  body: {
+    type: 'outward', direction: 'external', sourceBranch: b2, destinationPerson: 'Repair Shop', purpose: 'From the second branch',
+    items: [{ itemName: 'Office Chair', quantity: 1, unit: 'pcs' }],
+  },
+});
+check('a pass generated at another branch starts with that branch’s code',
+  secondBranchPass.status === 201 && secondBranchPass.json?.passNumber.startsWith('SB-GPE-ONR-'), JSON.stringify(secondBranchPass.json?.passNumber));
+
+const beforeRecode = (await api('GET', '/gate-passes', { token: admin })).json;
+const generatedAt = (branchId) => beforeRecode.filter(p => (p.sourceBranch || p.destinationBranch) === branchId);
+const fromB1 = generatedAt(b1), fromB2 = generatedAt(b2);
+check('every pass number starts with the code of the branch it was generated at',
+  fromB1.length > 0 && fromB2.length > 0 &&
+  fromB1.every(p => p.passNumber.startsWith('MB-GP')) && fromB2.every(p => p.passNumber.startsWith('SB-GP')),
+  JSON.stringify(beforeRecode.map(p => p.passNumber)));
+check('inward entries carry the code of the gate that logged them', inward.json?.passNumber.startsWith('MB-GPE-INR-'));
+
+// One number as it looked before branch codes existed (no code in front) —
+// written straight into the database, like a pass from an older build.
+const legacyPass = fromB1[0];
+await client.db(SMOKE_DB).collection('gatePasses')
+  .updateOne({ id: legacyPass.id }, { $set: { passNumber: legacyPass.passNumber.replace(/^MB-/, '') } });
+
+const recode = await api('PATCH', `/branches/${b1}`, { token: admin, body: { code: 'hq' } });
+check('admin changes a branch code', recode.status === 200 && recode.json?.code === 'HQ', JSON.stringify(recode.json));
+const afterRecode = (await api('GET', '/gate-passes', { token: admin })).json;
+const numberNow = (p) => afterRecode.find(a => a.id === p.id)?.passNumber;
+check('changing the code updates the existing pass numbers of that branch and keeps every running number',
+  fromB1.every(p => numberNow(p) === p.passNumber.replace(/^MB-/, 'HQ-')),
+  JSON.stringify(fromB1.map(p => [p.passNumber, numberNow(p)]).filter(([a, b]) => b !== a.replace(/^MB-/, 'HQ-'))));
+check('a pass numbered before branch codes existed gets the code too', numberNow(legacyPass) === legacyPass.passNumber.replace(/^MB-/, 'HQ-'), numberNow(legacyPass));
+check('pass numbers of other branches are untouched', fromB2.every(p => numberNow(p) === p.passNumber));
+check('a branch code change bumps the version of the passes it rewrites',
+  afterRecode.find(a => a.id === fromB1[1].id)?.version === fromB1[1].version + 1);
+
+const lastOnr = Math.max(...afterRecode.filter(p => /-ONR-/.test(p.passNumber)).map(p => Number(p.passNumber.match(/(\d+)$/)[1])));
+const recodedPass = await api('POST', '/gate-passes', {
+  token: admin,
+  body: {
+    type: 'outward', direction: 'external', destinationPerson: 'Repair Shop', purpose: 'After the code change',
+    items: [{ itemName: 'Office Chair', quantity: 1, unit: 'pcs' }],
+  },
+});
+check('new passes use the changed code and continue the same running number',
+  recodedPass.json?.passNumber === `HQ-GPE-ONR-${yr}-${String(lastOnr + 1).padStart(2, '0')}`,
+  `${recodedPass.json?.passNumber} (last ONR was ${lastOnr})`);
+
+const recodeAudit = (await api('GET', '/audit', { token: admin })).json
+  .find(l => l.action === 'UPDATE_BRANCH' && l.targetId === b1 && l.details?.changes?.code);
+check('a branch code change is audited with before → after and the numbers it updated',
+  recodeAudit?.details?.changes?.code?.from === 'MB' && recodeAudit?.details?.changes?.code?.to === 'HQ' &&
+  recodeAudit?.details?.passNumbersUpdated === fromB1.length, JSON.stringify(recodeAudit?.details));
 
 // ─── Production refuses to start on the public dev JWT secret ────────────────
 const { spawnSync } = await import('node:child_process');
