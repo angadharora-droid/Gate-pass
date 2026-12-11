@@ -6,7 +6,7 @@ import {
 } from '../data/db.js';
 import { authMiddleware, requireRole } from '../middleware/auth.js';
 import { hasRole, rolesOf, primaryRole } from '../lib/roles.js';
-import { hashPassword } from '../lib/security.js';
+import { hashPassword, credentialError } from '../lib/security.js';
 import { asyncHandler } from '../lib/asyncHandler.js';
 
 // ─── AUDIT ────────────────────────────────────────────────────────────────────
@@ -28,7 +28,7 @@ const USER_AUDIT_FIELDS = ['name', 'email', 'loginId', 'roles', 'branch', 'depar
 // `departments` is the pre-fetched departments list (one query per request,
 // not one per user).
 function enrichUser(u, departments) {
-  const { passwordHash, password, ...safe } = u;
+  const { passwordHash, password, failedAttempts, lockedUntil, ...safe } = u;
   const dept = safe.departmentId ? departments.find(d => d.id === safe.departmentId) : null;
   return { ...safe, departmentName: dept?.name || null };
 }
@@ -189,8 +189,10 @@ usersRouter.post('/', requireRole('admin'), asyncHandler(async (req, res) => {
   // send `roles` (array); a bare `role` still works for single-role accounts.
   const finalRoles = [...new Set(Array.isArray(roles) && roles.length ? roles : (role ? [role] : []))];
   if (!name?.trim() || !password || !finalRoles.length || !branch) {
-    return res.status(400).json({ error: 'name, password, role(s), branch are required' });
+    return res.status(400).json({ error: 'name, PIN or password, role(s), branch are required' });
   }
+  const credError = credentialError(password);
+  if (credError) return res.status(400).json({ error: credError });
   const cleanEmail = email?.trim() ? email.toLowerCase().trim() : null;
   const cleanLoginId = normalizeLoginId(loginId) || null;
   // Not everyone has an email — but everyone needs SOME way to sign in
@@ -286,7 +288,14 @@ usersRouter.patch('/:id', requireRole('admin'), asyncHandler(async (req, res) =>
   if (!user.email && !user.loginId) {
     return res.status(400).json({ error: 'User must keep a login ID or an email address to sign in' });
   }
-  if (password !== undefined && password) user.passwordHash = hashPassword(password);
+  if (password !== undefined && password) {
+    const credError = credentialError(password);
+    if (credError) return res.status(400).json({ error: credError });
+    user.passwordHash = hashPassword(password);
+    // A reset PIN/password also lifts any wrong-try lock on the account
+    user.failedAttempts = 0;
+    user.lockedUntil = null;
+  }
   if (branch !== undefined) user.branch = branch;
 
   const nextDepartmentId = departmentId !== undefined ? (departmentId || null) : user.departmentId;

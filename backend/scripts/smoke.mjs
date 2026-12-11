@@ -1291,6 +1291,35 @@ check('a branch code change is audited with before → after and the numbers it 
   recodeAudit?.details?.changes?.code?.from === 'MB' && recodeAudit?.details?.changes?.code?.to === 'HQ' &&
   recodeAudit?.details?.passNumbersUpdated === fromB1.length, JSON.stringify(recodeAudit?.details));
 
+// ─── PIN or password, and the per-account lockout ────────────────────────────
+const pinUser = (loginId, password) => api('POST', '/users', {
+  token: admin, body: { name: 'Pin Tester', loginId, password, role: 'staff', branch: b1, departmentId: d1 },
+});
+const weakSame = await pinUser('pin.same', '111111');
+const weakRun = await pinUser('pin.run', '654321');
+check('easy PINs refused (same digit, straight run)', weakSame.status === 400 && weakRun.status === 400);
+const pinCreated = await pinUser('pin.user', '482915');
+check('user created with a 6-digit PIN', pinCreated.status === 201 && pinCreated.json?.passwordHash === undefined);
+const pinLogin = await api('POST', '/auth/login', { body: { identifier: 'pin.user', password: '482915' } });
+check('login with a 6-digit PIN works', pinLogin.status === 200);
+
+// Wrong tries from different IPs (the in-memory throttle is per IP) still lock the account
+const loginFrom = (ip, password) => fetch(`${BASE}/auth/login`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
+  body: JSON.stringify({ identifier: 'pin.user', password }),
+}).then(r => r.status);
+const wrongTries = [];
+for (let i = 1; i <= 5; i++) wrongTries.push(await loginFrom(`10.9.0.${i}`, '000001'));
+check('5 wrong PINs answered 401', wrongTries.every(s => s === 401), wrongTries.join(','));
+check('account locked after 5 wrong tries, even with the right PIN (423)', await loginFrom('10.9.0.6', '482915') === 423);
+const usersAfterLock = (await api('GET', '/users', { token: admin })).json;
+check('lock fields never sent to the client', usersAfterLock.every(u => u.lockedUntil === undefined && u.failedAttempts === undefined));
+const weakReset = await api('PATCH', `/users/${pinCreated.json?.id}`, { token: admin, body: { password: '222222' } });
+check('admin reset refuses an easy PIN', weakReset.status === 400);
+const pinReset = await api('PATCH', `/users/${pinCreated.json?.id}`, { token: admin, body: { password: '739154' } });
+check('admin PIN reset clears the lock', pinReset.status === 200 && await loginFrom('10.9.0.7', '739154') === 200);
+
 // ─── Production refuses to start on the public dev JWT secret ────────────────
 const { spawnSync } = await import('node:child_process');
 const secretCheck = (env) => spawnSync(process.execPath, ['--input-type=module', '-e',

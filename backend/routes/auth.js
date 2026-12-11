@@ -54,8 +54,28 @@ function recordFailure(req) {
   }
 }
 
+// ─── PER-ACCOUNT LOCKOUT ──────────────────────────────────────────────────────
+// The throttle above is per IP and in memory. This one is kept on the user
+// record, so it holds from any IP and across restarts: 5 wrong tries lock that
+// one account for 5 minutes. Success (or an admin PIN/password reset) clears it.
+const MAX_ATTEMPTS = 5;
+const LOCK_MINUTES = 5;
+
+async function recordAccountFailure(user) {
+  const after = await dbc('users').findOneAndUpdate(
+    { id: user.id },
+    { $inc: { failedAttempts: 1 } },
+    { returnDocument: 'after', projection: { _id: 0, failedAttempts: 1 } },
+  );
+  if ((after?.failedAttempts || 0) >= MAX_ATTEMPTS) {
+    await dbc('users').updateOne({ id: user.id }, {
+      $set: { failedAttempts: 0, lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60 * 1000) },
+    });
+  }
+}
+
 async function safeUserView(user) {
-  const { passwordHash, password, ...safe } = user;
+  const { passwordHash, password, failedAttempts, lockedUntil, ...safe } = user;
   const branch = user.branch ? await dbc('branches').findOne({ id: user.branch }, NO_ID) : null;
   const dept = user.departmentId ? await dbc('departments').findOne({ id: user.departmentId }, NO_ID) : null;
   return { ...safe, branchName: branch?.name, departmentName: dept?.name || null };
@@ -70,15 +90,26 @@ router.post('/login', rateLimitLogin, asyncHandler(async (req, res) => {
   const user = who
     ? await dbc('users').findOne(who.includes('@') ? { email: who } : { loginId: who }, NO_ID)
     : null;
+  const active = !!user && user.active !== false;
 
-  // Never reveal whether it was the identifier or the password that was wrong.
-  const ok = user && user.active !== false && verifyPassword(password, user.passwordHash);
+  if (active && user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
+    const retryMins = Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 60000);
+    return res.status(423).json({ error: `Too many attempts. Try again in ${retryMins} minute(s)` });
+  }
+
+  // `password` is the PIN or password. Never reveal whether it was the
+  // identifier or the PIN/password that was wrong.
+  const ok = active && verifyPassword(password, user.passwordHash);
   if (!ok) {
     recordFailure(req);
+    if (active) await recordAccountFailure(user);
     return res.status(401).json({ error: 'Invalid credentials' });
   }
 
   attempts.delete(req._loginKey); // clear this account's throttle on success
+  if (user.failedAttempts || user.lockedUntil) {
+    await dbc('users').updateOne({ id: user.id }, { $set: { failedAttempts: 0, lockedUntil: null } });
+  }
   const token = signToken(user.id);
   await logAudit('LOGIN', user.id, user.id, { identifier: who });
   res.json({ token, user: await safeUserView(user) });

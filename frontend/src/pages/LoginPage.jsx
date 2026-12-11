@@ -55,7 +55,7 @@ export default function LoginPage() {
           />
         </div>
         <div className="form-group" style={{ marginBottom: 20 }}>
-          <label className="form-label" htmlFor="login-password">Password</label>
+          <label className="form-label" htmlFor="login-password">PIN or password</label>
           <div className="input-wrap">
             <input
               id="login-password"
@@ -65,13 +65,13 @@ export default function LoginPage() {
               required
               value={password}
               onChange={e => setPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder="6-digit PIN or password"
             />
             <button
               type="button"
               className="input-affix"
               onClick={() => setShowPassword(s => !s)}
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              aria-label={showPassword ? 'Hide PIN or password' : 'Show PIN or password'}
             >
               {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
             </button>

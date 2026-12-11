@@ -48,6 +48,29 @@ export function verifyPassword(plain, stored) {
   return expected.length === derived.length && crypto.timingSafeEqual(expected, derived);
 }
 
+// ─── PIN OR PASSWORD ────────────────────────────────────────────────────────
+// Staff choose a 6-digit PIN or a password. Both are stored the same way
+// (passwordHash above); exactly six digits counts as a PIN. Anything else is a
+// password and keeps the existing rule (required, no minimum length).
+const PIN_RE = /^\d{6}$/;
+const WEAK_PIN_ERROR = 'That PIN is too easy to guess — avoid the same digit repeated or a run like 123456';
+
+function isWeakPin(pin) {
+  const d = [...pin].map(Number);
+  const same = d.every(x => x === d[0]);
+  const up = d.every((x, i) => i === 0 || x === d[i - 1] + 1);
+  const down = d.every((x, i) => i === 0 || x === d[i - 1] - 1);
+  return same || up || down;
+}
+
+// Checked when a PIN or password is SET (admin create / reset). Returns an
+// error message, or '' when the value is acceptable.
+export function credentialError(value) {
+  const s = String(value ?? '');
+  if (PIN_RE.test(s) && isWeakPin(s)) return WEAK_PIN_ERROR;
+  return '';
+}
+
 // ─── SIGNED TOKENS (compact JWT-style: HMAC-SHA256) ─────────────────────────
 const b64url = (buf) =>
   Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');

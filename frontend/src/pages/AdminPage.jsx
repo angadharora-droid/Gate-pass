@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../utils/api';
 import { X, AlertTriangle, Building2, ScrollText, Package, Truck } from 'lucide-react';
 import { UNITS } from '../components/ItemsGridEditor';
+import { credentialError, CREDENTIAL_HINT } from '../utils/credential';
 
 const ROLES = ['admin', 'supermanager', 'manager', 'staff', 'time_office'];
 // Roles that are branch-bound with no department (mirrors backend NO_DEPT_ROLES)
@@ -118,6 +119,8 @@ function UsersTab() {
   }, [modal, form.role, form.extraRoles, form.branch, departments]);
 
   const handleSave = async () => {
+    const credError = form.password ? credentialError(form.password) : '';
+    if (credError) { setError(credError); return; }
     setError(''); setLoading(true);
     try {
       const { extraRoles, ...rest } = form;
@@ -230,8 +233,9 @@ function UsersTab() {
               <input className="form-input" type="email" value={form.email} onChange={e => set('email', e.target.value)} placeholder="john@hotel.com" />
             </div>
             <div className="form-group">
-              <label className="form-label">Password {modal !== 'create' && <span style={{ fontWeight: 400, color: 'var(--text3)' }}>(leave blank to keep)</span>}</label>
+              <label className="form-label">{modal === 'create' ? 'PIN or password' : 'New PIN or password'} {modal !== 'create' && <span style={{ fontWeight: 400, color: 'var(--text3)' }}>(leave blank to keep)</span>}</label>
               <input className="form-input" type="password" value={form.password} onChange={e => set('password', e.target.value)} placeholder="••••••••" />
+              <div className="form-hint">{CREDENTIAL_HINT}</div>
             </div>
             <div className="form-row">
               <div className="form-group">
